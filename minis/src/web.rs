@@ -1006,7 +1006,21 @@ fn upload(shared: &Shared, stream: &TcpStream, request: &Request) -> io::Result<
                     // A page that sent the file's SHA-256 must match it: a
                     // truncated or reordered upload fails here, not later.
                     let hash_ok = match &expected_hash {
-                        Some(want) => format!("{:x}", upload.digest.clone().finalize()) == *want,
+                        Some(want) => {
+                            let got: String = upload
+                                .digest
+                                .clone()
+                                .finalize()
+                                .iter()
+                                .fold(String::new(), |mut acc, b| {
+                                    let _ = std::fmt::Write::write_fmt(
+                                        &mut acc,
+                                        format_args!("{b:02x}"),
+                                    );
+                                    acc
+                                });
+                            got == *want
+                        }
                         None => true,
                     };
                     if valid && hash_ok {
