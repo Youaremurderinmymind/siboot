@@ -64,6 +64,8 @@ pub async fn sign(
 fn sign_advice(text: &str) -> String {
     if text.contains("No existing development certificate matches") {
         "The chosen certificate's private key doesn't match an active development certificate on this Apple team. Its matching private key is required to sign; nothing was created, imported, or revoked. Choose a .p12 whose key belongs to a certificate on this team.".into()
+    } else if text.contains("No Payload directory") {
+        "ไฟล์ที่เลือกไม่ใช่ IPA ที่สมบูรณ์ — ไม่พบโฟลเดอร์ Payload/ ข้างใน. มักเกิดจากไฟล์ยังโหลดจาก iCloud ไม่ครบ หรือไฟล์นั้นเป็น ZIP ธรรมดา. ให้เปิดไฟล์ในแอป Files ให้โหลดครบ (แตะค้าง → ดาวน์โหลด) แล้วเลือกใหม่, หรืออัปโหลด IPA ที่ดาวน์โหลดมาจริง ๆ".into()
     } else if text.starts_with("device registration failed") {
         "Apple wouldn't register this iPhone with your developer team, so it won't issue a \
          provisioning profile."

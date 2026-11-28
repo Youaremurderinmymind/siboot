@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 /// The page: one file, its style and script inline.
 const PAGE: &str = include_str!("web.html");
@@ -311,6 +312,9 @@ struct Upload {
     received: u64,
     path: PathBuf,
     file: std::fs::File,
+    /// SHA-256 of the bytes received so far, so a truncated or reordered
+    /// upload can be rejected instead of failing later inside the signer.
+    digest: Sha256,
 }
 
 enum ChunkOutcome {
@@ -926,6 +930,11 @@ fn upload(shared: &Shared, stream: &TcpStream, request: &Request) -> io::Result<
     else {
         return refuse(stream, 400);
     };
+    // The whole file's SHA-256 as the page computed it, when it sent one.
+    let expected_hash = request
+        .header("x-ipa-sha256")
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|h| h.to_ascii_lowercase());
     let Some(token) = request.header("x-ipa-token") else {
         return refuse(stream, 400);
     };
@@ -981,6 +990,7 @@ fn upload(shared: &Shared, stream: &TcpStream, request: &Request) -> io::Result<
             } else if upload.file.write_all(&request.body).is_err() {
                 ChunkOutcome::Failed
             } else {
+                upload.digest.update(&request.body);
                 upload.received += request.body.len() as u64;
                 if upload.received < upload.size {
                     ChunkOutcome::More
@@ -993,7 +1003,13 @@ fn upload(shared: &Shared, stream: &TcpStream, request: &Request) -> io::Result<
                         .and_then(|mut file| file.read_exact(&mut magic))
                         .is_ok()
                         && magic == kind.magic();
-                    if valid {
+                    // A page that sent the file's SHA-256 must match it: a
+                    // truncated or reordered upload fails here, not later.
+                    let hash_ok = match &expected_hash {
+                        Some(want) => format!("{:x}", upload.digest.clone().finalize()) == *want,
+                        None => true,
+                    };
+                    if valid && hash_ok {
                         ChunkOutcome::Complete
                     } else {
                         ChunkOutcome::Invalid
@@ -1056,6 +1072,7 @@ fn new_upload(question: u64, token: String, size: u64, kind: FileKind) -> io::Re
         received: 0,
         path,
         file,
+        digest: Sha256::new(),
     })
 }
 fn answer(shared: &Shared, stream: &TcpStream, request: &Request) -> io::Result<()> {

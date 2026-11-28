@@ -541,6 +541,20 @@ footer{display:flex; align-items:center; justify-content:space-between; gap:12px
       picker.value = "";
       return false;
     }
+    // Hash the whole file first, so the installer can prove it arrived intact
+    // (a file still downloading from iCloud arrives truncated and would only
+    // fail later, inside the signer).
+    let sha256 = "";
+    if (crypto.subtle && kind === "ipa") {
+      status.textContent = "กำลังตรวจไฟล์…";
+      try {
+        const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+        sha256 = Array.from(new Uint8Array(digest),
+          (b) => b.toString(16).padStart(2, "0")).join("");
+      } catch (err) {
+        sha256 = "";
+      }
+    }
     const token = Array.from(crypto.getRandomValues(new Uint8Array(16)),
       (byte) => byte.toString(16).padStart(2, "0")).join("");
     busy(true);
@@ -556,6 +570,7 @@ footer{display:flex; align-items:center; justify-content:space-between; gap:12px
             "X-IPA-Size": String(file.size),
             "X-IPA-Offset": String(offset),
             "X-IPA-Token": token,
+            ...(sha256 ? { "X-IPA-SHA256": sha256 } : {}),
           },
           body: file.slice(offset, end),
           cache: "no-store",
