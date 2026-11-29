@@ -298,9 +298,12 @@ Open Minis, with your own Apple Account.
   {exportcert}
       Sign in and write this account's signing
       certificate as a .p12 (key + certificate),
-      protected by a password you choose. --out
-      picks the path; SIBOOT_P12_PASSWORD supplies
-      the password instead of the prompt.
+      protected by a password you choose. Saves to
+      the Minis shared folder by default, so the
+      Files app can take it out. --out picks the
+      path; SIBOOT_P12_PASSWORD supplies the
+      password instead of the prompt. The web page
+      also offers this right after an install.
 
 {options}
   {apple_id}
@@ -316,7 +319,8 @@ Open Minis, with your own Apple Account.
       this option is omitted.
   {out}
       With export-cert: where to write the .p12
-      (default ~/.siboot/signing-certificate.p12).
+      (default /var/minis/shared/signing-certificate.p12,
+      which shows in the Files app).
   {anisette}
       Sign in through this anisette server only.
   {turn_on}
@@ -857,19 +861,283 @@ async fn pipeline(args: &Args) -> Result<()> {
         let label = format!("Open {}", signed.name);
         ui::link(&label, "sideinstaller://");
     }
+    // On the page, offer to save the signing certificate too: that is where a
+    // .p12 is actually useful (ESign, Ksign, AltStore), and it is the only
+    // place the user can be asked for its password mid-run.
+    let mut saved_p12: Option<String> = None;
+    if web::page().is_some()
+        && ui::confirm("บันทึกใบรับรอง .p12 ไว้ใช้กับแอปอื่นด้วยไหม?", false)
+    {
+        let out = default_p12_path(&args.home);
+        match save_p12(&mut session, &out).await {
+            Ok(path) => saved_p12 = Some(path.display().to_string()),
+            Err(e) => ui::warn(&format!("บันทึก .p12 ไม่ได้: {}", e.advice)),
+        }
+    }
+
     // Optional, privacy-light notice to the build's host is sent at the very
     // end, in `main`, so a failed run is reported too.
+    let mut notes: Vec<&str> = vec![
+        "Open it from your Home Screen. The first time, iOS asks you to trust your Apple \
+         Account: Settings › General › VPN & Device Management.",
+        team::lasts(session.kind, session.first),
+    ];
+    let saved_line;
+    if let Some(path) = &saved_p12 {
+        saved_line = format!("ใบรับรอง .p12 อยู่ที่ {path} — เปิดแอป Files เพื่อเอาไปใช้กับ ESign/Ksign");
+        notes.push(&saved_line);
+    }
+    ui::finish(&format!("{} is installed", signed.name), &notes);
+    Ok(())
+}
+
+
+/// Install one signed app and record it in the history. Shared by the first
+/// `--ipa` and every extra one, so a multi-file run reports each the same way.
+async fn install_and_record(
+    args: &Args,
+    signed: &sign::Signed,
+    source_ipa: Option<&Path>,
+) -> Result<()> {
+    let pairing_path = args.pairing_path();
+    let mut connection = tunnel::open(args.device, &pairing_path).await?;
+    let uploaded = install::install(&mut connection, &signed.app_dir).await?;
+    ui::ok(&format!("{} installed ({})", signed.name, signed.bundle_id));
+    history::record(
+        &args.home,
+        history::Record {
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            name: signed.name.clone(),
+            bundle_id: Some(signed.bundle_id.clone()),
+            version: signed.version.clone(),
+            ok: true,
+        },
+    );
+    // Keep the source IPA so `siboot renew` can re-sign it later without the
+    // user finding the file again. The name is the app's, so a later version
+    // replaces it rather than piling up.
+    if let Some(source) = source_ipa {
+        if let Some(name) = kept_name(signed) {
+            let kept_dir = args.home.join("kept");
+            let _ = std::fs::create_dir_all(&kept_dir);
+            let _ = std::fs::copy(source, kept_dir.join(name));
+        }
+    }
+    ui::done(&format!("installed · {uploaded}"));
+    Ok(())
+}
+
+/// Every IPA kept by an earlier install, newest name first, for `renew`.
+fn kept_ipas(home: &Path) -> Result<Vec<String>> {
+    let dir = home.join("kept");
+    let mut paths: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "ipa"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    paths.sort();
+    if paths.is_empty() {
+        return Err(Fail::new(
+            "ไม่มี IPA ที่เก็บไว้ให้ต่ออายุ",
+            format!("{} is empty", dir.display()),
+        ));
+    }
+    Ok(paths)
+}
+
+/// The file name an app's kept IPA gets, e.g. `ESign-1.0.ipa`.
+fn kept_name(signed: &sign::Signed) -> Option<String> {
+    let safe: String = signed
+        .name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    Some(match &signed.version {
+        Some(v) => format!("{safe}-{v}.ipa"),
+        None => format!("{safe}.ipa"),
+    })
+}
+
+/// Which way `siboot backup` / `siboot restore` copy.
+enum Direction {
+    Backup,
+    Restore,
+}
+
+/// Copy `~/.siboot` to `--out`, or a backup in `--out` back over it.
+///
+/// The point is moving to a new iPhone without pairing and signing in again:
+/// the pairing file, the anisette identity and the sign-in token all live in
+/// that folder. It therefore holds secrets, so a restore only writes files it
+/// was given and never deletes anything already there.
+fn copy_siboot(args: &Args, direction: Direction) -> Result<()> {
+    let other = args
+        .out
+        .clone()
+        .ok_or_else(|| Fail::by_user("ต้องระบุโฟลเดอร์ด้วย --out"))?;
+    let (from, to, verb) = match direction {
+        Direction::Backup => (&args.home, &other, "สำรองข้อมูลไปยัง"),
+        Direction::Restore => (&other, &args.home, "กู้คืนจาก"),
+    };
+    if !from.is_dir() {
+        return Err(Fail::new(
+            format!("ไม่พบโฟลเดอร์ {}", from.display()),
+            "nothing to copy".to_string(),
+        ));
+    }
+    ui::activity(&format!("{verb} {}", to.display()));
+    let (files, bytes) = copy_tree(from, to)?;
+    ui::ok(&format!("คัดลอก {files} ไฟล์ ({:.1} KB)", bytes as f64 / 1024.0));
     ui::finish(
-        &format!("{} is installed", signed.name),
+        match direction {
+            Direction::Backup => "สำรองข้อมูลแล้ว",
+            Direction::Restore => "กู้คืนแล้ว",
+        },
         &[
-            "Open it from your Home Screen. The first time, iOS asks you to trust your Apple \
-             Account: Settings › General › VPN & Device Management.",
-            team::lasts(session.kind, session.first),
+            "โฟลเดอร์นี้มีการจับคู่และข้อมูลลงชื่อเข้าใช้ Apple — เก็บเป็นความลับ อย่าแชร์",
+            "ย้ายไปเครื่องใหม่: คัดลอกโฟลเดอร์ไปวางใน Minis แล้วรัน siboot restore --out <โฟลเดอร์>",
         ],
     );
     Ok(())
 }
 
+/// Recursively copy `from` into `to`, returning (files, bytes) copied.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Result<(usize, u64)> {
+    use std::io::ErrorKind;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    std::fs::create_dir_all(to).map_err(|e| {
+        Fail::new(format!("สร้าง {} ไม่ได้", to.display()), e.to_string())
+    })?;
+    let entries = std::fs::read_dir(from).map_err(|e| {
+        Fail::new(format!("อ่าน {} ไม่ได้", from.display()), e.to_string())
+    })?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let target = to.join(entry.file_name());
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => continue,
+        };
+        if kind.is_dir() {
+            // Skip the downloaded binaries' cache: large and rebuildable.
+            let (f, b) = copy_tree(&entry.path(), &target)?;
+            files += f;
+            bytes += b;
+        } else if kind.is_file() {
+            match std::fs::copy(entry.path(), &target) {
+                Ok(size) => {
+                    files += 1;
+                    bytes += size;
+                }
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    ui::detail(&format!("ข้าม {} (ไม่มีสิทธิ์)", entry.path().display()));
+                }
+                Err(e) => {
+                    return Err(Fail::new(
+                        format!("คัดลอก {} ไม่ได้", entry.path().display()),
+                        e.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// `siboot export-cert`: sign in, then write this account's signing key and
+/// its certificate as a `.p12` the user can take elsewhere. The key never
+/// leaves the device except in this file, whose password the user chooses.
+async fn export_certificate(args: &Args) -> Result<()> {
+    ui::step(2, "Signing in to your Apple Account");
+    let mut session = account::sign_in(args).await?;
+    ui::done(&session.team);
+
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| default_p12_path(&args.home));
+    let path = save_p12(&mut session, &out).await?;
+    ui::finish(
+        "บันทึกใบรับรองแล้ว",
+        &[
+            "ไฟล์ .p12 มีกุญแจลงนามและใบรับรองของคุณ ป้องกันด้วยรหัสผ่านที่ตั้งไว้ — เก็บเป็นความลับ",
+            "เปิดแอป Files เพื่อเอาไฟล์ไปใช้กับ ESign, Ksign, AltStore หรือ SideStore",
+            &format!("ที่เก็บ: {path}"),
+        ],
+    );
+    Ok(())
+}
+
+/// Where an exported `.p12` goes when `--out` is not given: the Minis shared
+/// folder, which shows up in the Files app, so the file can actually be taken
+/// out. Falls back to `~/.siboot` where that folder doesn't exist.
+fn default_p12_path(home: &Path) -> PathBuf {
+    let shared = Path::new("/var/minis/shared");
+    if shared.is_dir() {
+        shared.join("signing-certificate.p12")
+    } else {
+        home.join("signing-certificate.p12")
+    }
+}
+
+/// Ask for a password, export the signed-in account's identity, and write it
+/// with owner-only permissions. Shared by `export-cert` and the offer made
+/// after an install.
+async fn save_p12(session: &mut account::Session, out: &Path) -> Result<PathBuf> {
+    let password = std::env::var("SIBOOT_P12_PASSWORD")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            ui::ask_secret(
+                "ตั้งรหัสผ่านสำหรับไฟล์ .p12",
+                "รหัสผ่าน",
+                "ใช้ป้องกันกุญแจส่วนตัวข้างใน",
+                "Password for the .p12 (not shown): ",
+            )
+            .ok()
+            .flatten()
+        })
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| Fail::by_user("ไม่ได้ใส่รหัสผ่านสำหรับ .p12"))?;
+
+    ui::activity("กำลังสร้างไฟล์ .p12");
+    let bytes = session
+        .sideloader
+        .export_p12(&password)
+        .await
+        .map_err(|e| {
+            let text = crate::error_text::report_text(&e);
+            Fail::new(
+                "ส่งออกใบรับรองไม่ได้ — ต้องลงนามแอปสำเร็จอย่างน้อยหนึ่งครั้งก่อน เพื่อให้ Apple ออกใบรับรองให้กุญแจนี้",
+                text,
+            )
+        })?;
+
+    std::fs::write(out, &bytes)
+        .map_err(|e| Fail::new(format!("เขียน {} ไม่ได้", out.display()), e.to_string()))?;
+    // Only the owner may read the private key.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600));
+    }
+    ui::ok(&format!("บันทึก {} ({:.1} KB)", out.display(), bytes.len() as f64 / 1024.0));
+    Ok(out.to_path_buf())
+}
 
 /// Install one signed app and record it in the history. Shared by the first
 /// `--ipa` and every extra one, so a multi-file run reports each the same way.
