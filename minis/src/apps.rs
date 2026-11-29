@@ -66,10 +66,10 @@ fn expiry_of(value: &plist::Value) -> Option<SystemTime> {
                 }
                 // One level down: MCMMetadata, ProfileInfo, Entitlements, ...
                 for (_, nested) in dict.iter() {
-                    if matches!(nested, plist::Value::Dictionary(_))
-                        && let Some(found) = find_date(nested)
-                    {
-                        return Some(found);
+                    if matches!(nested, plist::Value::Dictionary(_)) {
+                        if let Some(found) = find_date(nested) {
+                            return Some(found);
+                        }
                     }
                 }
                 None

@@ -293,6 +293,8 @@ Open Minis, with your own Apple Account.
       one with: restore --out FOLDER. Keeps the pairing,
       the sign-in token and the signing key, so a new iPhone
       needn't pair or sign in again. Holds secrets: keep it safe.
+  {restore}
+      Copy a backup made with backup back over ~/.siboot.
   {exportcert}
       Sign in and write this account's signing
       certificate as a .p12 (key + certificate),
@@ -753,6 +755,10 @@ async fn pipeline(args: &Args) -> Result<()> {
         ui::finish("The tunnel works", &["This iPhone accepts the pairing file, and the tunnel opens with it."]);
         return Ok(());
     }
+    if devmode {
+        ui::step(4, "Asking this iPhone for Developer Mode");
+        return developer_mode(args, &mut connection).await;
+    }
     if args.command == Command::List {
         let apps = apps::list(&mut connection).await?;
         let soon = apps::report(&apps);
@@ -765,10 +771,6 @@ async fn pipeline(args: &Args) -> Result<()> {
             }],
         );
         return Ok(());
-    }
-    if devmode {
-        ui::step(4, "Asking this iPhone for Developer Mode");
-        return developer_mode(args, &mut connection).await;
     }
     // The connection is closed here: iOS drops an idle tunnel during sign-in and
     // signing anyway, so a fresh one is opened to install (as Side by Side does).
@@ -894,12 +896,12 @@ async fn install_and_record(
     // Keep the source IPA so `siboot renew` can re-sign it later without the
     // user finding the file again. The name is the app's, so a later version
     // replaces it rather than piling up.
-    if let Some(source) = source_ipa
-        && let Some(name) = kept_name(signed)
-    {
-        let kept_dir = args.home.join("kept");
-        let _ = std::fs::create_dir_all(&kept_dir);
-        let _ = std::fs::copy(source, kept_dir.join(name));
+    if let Some(source) = source_ipa {
+        if let Some(name) = kept_name(signed) {
+            let kept_dir = args.home.join("kept");
+            let _ = std::fs::create_dir_all(&kept_dir);
+            let _ = std::fs::copy(source, kept_dir.join(name));
+        }
     }
     ui::done(&format!("installed · {uploaded}"));
     Ok(())
