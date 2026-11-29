@@ -211,11 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn days_until_is_negative_for_past_dates() {
+    fn days_until_counts_whole_days_either_side() {
+        // A few seconds of clock drift between the two `now()` calls must not
+        // change the day count, so the assertions allow one day of slack.
         let past = SystemTime::now() - Duration::from_secs(3 * 86_400);
-        assert_eq!(days_until(past), -3);
+        let days = days_until(past);
+        assert!((-3..=-2).contains(&days), "{days}");
         let future = SystemTime::now() + Duration::from_secs(5 * 86_400);
-        assert_eq!(days_until(future), 5);
+        let days = days_until(future);
+        assert!((4..=5).contains(&days), "{days}");
     }
 
     #[test]
