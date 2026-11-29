@@ -8,6 +8,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use idevice::RsdService;
 use idevice::installation_proxy::InstallationProxyClient;
 
 use crate::fail::{chain, Fail, Result};

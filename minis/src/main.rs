@@ -627,7 +627,7 @@ async fn pipeline(args: &Args) -> Result<()> {
 
     // In the web workflow, choose what to install first: a known signer (which
     // downloads by URL) or the user's own IPA from Files. `--ipa` still wins.
-    let ipa_choice = if args.command == Command::All && args.ipa.is_none() && web::page().is_some()
+    let ipa_choice = if args.command == Command::All && args.ipas.is_empty() && web::page().is_some()
     {
         match web::choose_ipa_source() {
             Some(choice) => Some(choice),
@@ -967,7 +967,7 @@ fn copy_siboot(args: &Args, direction: Direction) -> Result<()> {
     if !from.is_dir() {
         return Err(Fail::new(
             format!("ไม่พบโฟลเดอร์ {}", from.display()),
-            "nothing to copy".into(),
+            "nothing to copy".to_string(),
         ));
     }
     ui::activity(&format!("{verb} {}", to.display()));
