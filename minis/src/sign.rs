@@ -20,6 +20,10 @@ pub struct Signed {
     pub name: String,
     /// `CFBundleShortVersionString`, when it has one.
     pub version: Option<String>,
+    /// The provisioning profile the signature was made with, as it was
+    /// embedded (`embedded.mobileprovision`). Exported beside a `.p12`, since
+    /// most other signing tools want the pair.
+    pub profile: Option<Vec<u8>>,
 }
 
 pub async fn sign(
@@ -51,12 +55,16 @@ pub async fn sign(
             Fail::new(sign_advice(&text), text)
         })?;
     let (bundle_id, name, version) = bundle_info(&app_dir)?;
+    // The signer embeds the team's profile into the app; keep a copy so a
+    // later export can hand out the certificate and its profile together.
+    let profile = std::fs::read(app_dir.join("embedded.mobileprovision")).ok();
     ui::ok(&format!("signed {name} as {bundle_id}"));
     Ok(Signed {
         app_dir,
         bundle_id,
         name,
         version,
+        profile,
     })
 }
 

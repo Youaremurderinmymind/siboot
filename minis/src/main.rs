@@ -302,8 +302,11 @@ Open Minis, with your own Apple Account.
       the Minis shared folder by default, so the
       Files app can take it out. --out picks the
       path; SIBOOT_P12_PASSWORD supplies the
-      password instead of the prompt. The web page
-      also offers this right after an install.
+      password instead of the prompt. The matching
+      .mobileprovision (from the last signing run)
+      is written beside it, since the two are used
+      together. The web page also offers this right
+      after an install.
 
 {options}
   {apple_id}
@@ -869,7 +872,7 @@ async fn pipeline(args: &Args) -> Result<()> {
         && ui::confirm("บันทึกใบรับรอง .p12 ไว้ใช้กับแอปอื่นด้วยไหม?", false)
     {
         let out = default_p12_path(&args.home);
-        match save_p12(&mut session, &out).await {
+        match save_p12(&mut session, &args.home, &out).await {
             Ok(path) => saved_p12 = Some(path.display().to_string()),
             Err(e) => ui::warn(&format!("บันทึก .p12 ไม่ได้: {}", e.advice)),
         }
@@ -884,7 +887,9 @@ async fn pipeline(args: &Args) -> Result<()> {
     ];
     let saved_line;
     if let Some(path) = &saved_p12 {
-        saved_line = format!("ใบรับรอง .p12 อยู่ที่ {path} — เปิดแอป Files เพื่อเอาไปใช้กับ ESign/Ksign");
+        saved_line = format!(
+            "ใบรับรอง .p12 และ .mobileprovision คู่กันอยู่ที่ {path} — ใช้กับ ESign/Ksign ได้เลย"
+        );
         notes.push(&saved_line);
     }
     ui::finish(&format!("{} is installed", signed.name), &notes);
@@ -924,6 +929,14 @@ async fn install_and_record(
             let kept_dir = args.home.join("kept");
             let _ = std::fs::create_dir_all(&kept_dir);
             let _ = std::fs::copy(source, kept_dir.join(name));
+        }
+    }
+    // Keep the profile too: a `.p12` is only half of what other tools need.
+    if let Some(profile) = &signed.profile {
+        let kept_dir = args.home.join("kept");
+        let _ = std::fs::create_dir_all(&kept_dir);
+        if let Some(stem) = kept_name(signed).map(|n| n.replace(".ipa", "")) {
+            let _ = std::fs::write(kept_dir.join(format!("{stem}.mobileprovision")), profile);
         }
     }
     ui::done(&format!("installed · {uploaded}"));
@@ -966,6 +979,40 @@ fn kept_name(signed: &sign::Signed) -> Option<String> {
         Some(v) => format!("{safe}-{v}.ipa"),
         None => format!("{safe}.ipa"),
     })
+}
+
+/// The most recently written profile kept from a signing run, if any. Profiles
+/// live in `~/.siboot/kept/*.mobileprovision`, next to the IPA they signed.
+fn newest_kept_profile(home: &Path, of: &Path) -> Option<Vec<u8>> {
+    // Look beside the output first (someone may keep them together), then in
+    // the home the caller used.
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = of.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(home.join("kept"));
+    dirs.push(Path::new("/var/minis/shared").to_path_buf());
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let newest = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "mobileprovision"))
+            .filter_map(|p| {
+                let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+                Some((modified, p))
+            })
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, path)| path);
+        if let Some(path) = newest {
+            if let Ok(bytes) = std::fs::read(&path) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
 }
 
 /// Which way `siboot backup` / `siboot restore` copy.
@@ -1070,7 +1117,7 @@ async fn export_certificate(args: &Args) -> Result<()> {
         .out
         .clone()
         .unwrap_or_else(|| default_p12_path(&args.home));
-    let path = save_p12(&mut session, &out).await?;
+    let path = save_p12(&mut session, &args.home, &out).await?;
     ui::finish(
         "บันทึกใบรับรองแล้ว",
         &[
@@ -1097,7 +1144,7 @@ fn default_p12_path(home: &Path) -> PathBuf {
 /// Ask for a password, export the signed-in account's identity, and write it
 /// with owner-only permissions. Shared by `export-cert` and the offer made
 /// after an install.
-async fn save_p12(session: &mut account::Session, out: &Path) -> Result<PathBuf> {
+async fn save_p12(session: &mut account::Session, home: &Path, out: &Path) -> Result<PathBuf> {
     let password = std::env::var("SIBOOT_P12_PASSWORD")
         .ok()
         .filter(|p| !p.is_empty())
@@ -1136,6 +1183,22 @@ async fn save_p12(session: &mut account::Session, out: &Path) -> Result<PathBuf>
         let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600));
     }
     ui::ok(&format!("บันทึก {} ({:.1} KB)", out.display(), bytes.len() as f64 / 1024.0));
+
+    // The matching provisioning profile, from the last signing run: a .p12 on
+    // its own is not enough for ESign/Ksign/AltStore.
+    if let Some(profile) = newest_kept_profile(home, out) {
+        let side = out.with_extension("mobileprovision");
+        match std::fs::write(&side, &profile) {
+            Ok(()) => ui::ok(&format!(
+                "บันทึก {} ({:.1} KB)",
+                side.display(),
+                profile.len() as f64 / 1024.0
+            )),
+            Err(e) => ui::warn(&format!("เขียน {} ไม่ได้: {e}", side.display())),
+        }
+    } else {
+        ui::note("ยังไม่มีไฟล์ provisioning profile ให้คู่กัน — ติดตั้งแอปหนึ่งครั้งก่อน แล้ว export อีกครั้ง");
+    }
     Ok(out.to_path_buf())
 }
 
@@ -1217,6 +1280,30 @@ mod tests {
         assert!(!receives_pairing("com.aelsign.app.abcde12345"));
         assert!(!receives_pairing("com.aelsign.app.ABCDE12345.extra"));
     }
+    #[test]
+    fn the_newest_kept_profile_is_chosen() {
+        use std::io::Write as _;
+        let home = std::env::temp_dir().join(format!("aelsign-kept-{}", std::process::id()));
+        let kept = home.join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let old = kept.join("Old.mobileprovision");
+        let new = kept.join("New.mobileprovision");
+        std::fs::write(&old, b"old").unwrap();
+        // A later mtime, so "newest" is deterministic without sleeping long.
+        std::fs::File::create(&new).unwrap().write_all(b"new").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&new)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        let out = home.join("cert.p12");
+        assert_eq!(newest_kept_profile(&home, &out).unwrap(), b"new".to_vec());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn defaults_run_everything_through_localdevvpn() {
         let args = parse("");
