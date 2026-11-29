@@ -1076,7 +1076,7 @@ async fn export_certificate(args: &Args) -> Result<()> {
         &[
             "ไฟล์ .p12 มีกุญแจลงนามและใบรับรองของคุณ ป้องกันด้วยรหัสผ่านที่ตั้งไว้ — เก็บเป็นความลับ",
             "เปิดแอป Files เพื่อเอาไฟล์ไปใช้กับ ESign, Ksign, AltStore หรือ SideStore",
-            &format!("ที่เก็บ: {path}"),
+            &format!("ที่เก็บ: {}", path.display()),
         ],
     );
     Ok(())
@@ -1137,6 +1137,63 @@ async fn save_p12(session: &mut account::Session, out: &Path) -> Result<PathBuf>
     }
     ui::ok(&format!("บันทึก {} ({:.1} KB)", out.display(), bytes.len() as f64 / 1024.0));
     Ok(out.to_path_buf())
+}
+
+/// Step 4 of `siboot developer-mode`, through the open tunnel.
+async fn developer_mode(args: &Args, connection: &mut tunnel::Connection) -> Result<()> {
+    let request = if args.turn_on { devmode::Request::TurnOn } else { devmode::Request::Show };
+    let confirm = || ui::confirm("turn it on now?", false);
+    let outcome = devmode::run(connection, request, confirm).await?;
+    let unlock = "Once you unlock it, tap Turn On.";
+    match outcome {
+        devmode::Outcome::AlreadyOn => {
+            ui::done("already on");
+            ui::finish("Developer Mode is already on", &["So nothing was sent."]);
+        }
+        devmode::Outcome::Shown => {
+            ui::done("the switch now shows in Settings");
+            ui::finish(
+                "Developer Mode is in Settings",
+                &[
+                    "It now shows under Settings › Privacy & Security, near the bottom. Turn it \
+                     on there; iOS restarts to finish.",
+                    unlock,
+                ],
+            );
+        }
+        devmode::Outcome::ShownForPasscode => {
+            ui::done("the switch now shows in Settings");
+            ui::finish(
+                "Developer Mode is in Settings",
+                &[
+                    "iOS turns Developer Mode on from here only while the iPhone has no passcode, \
+                     so siboot showed it under Settings › Privacy & Security instead. Turn it on \
+                     there; iOS restarts to finish.",
+                    unlock,
+                ],
+            );
+        }
+        devmode::Outcome::TurningOn => {
+            ui::done("set to turn on");
+            ui::finish(
+                "Developer Mode is turning on",
+                &["This iPhone restarts now, and Minis stops with it.", unlock],
+            );
+        }
+        devmode::Outcome::HungUp => {
+            ui::done("the iPhone hung up, restarting");
+            ui::finish(
+                "This iPhone is restarting",
+                &[
+                    "It hung up right after the request, as it does when it restarts to turn \
+                     Developer Mode on.",
+                    unlock,
+                    "If it doesn't restart, run siboot developer-mode again.",
+                ],
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
