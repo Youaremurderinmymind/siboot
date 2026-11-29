@@ -25,6 +25,8 @@
 //! keeps it in the terminal.
 
 mod account;
+mod apps;
+mod history;
 mod bridge;
 mod devmode;
 mod download;
@@ -56,7 +58,7 @@ mod apple_session;
 mod error_text;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fail::{Fail, Result};
@@ -93,6 +95,17 @@ pub enum Command {
     DeveloperMode,
     /// Sign in and export this account's signing certificate as a `.p12`.
     ExportCert,
+    /// Steps 1-3, then list the installed apps and when they expire.
+    List,
+    /// Show this device's install history. No device or account needed.
+    History,
+    /// Copy `~/.siboot` to a folder. No device or account needed.
+    Backup,
+    /// Copy a backup back over `~/.siboot`. No device or account needed.
+    Restore,
+    /// Re-sign and reinstall every IPA kept in `~/.siboot/kept`, to renew them
+    /// before they expire.
+    Renew,
 }
 
 #[derive(Clone)]
@@ -111,7 +124,9 @@ pub struct Args {
     pub home: PathBuf,
     pub pairing_file: Option<PathBuf>,
     pub apple_id: Option<String>,
-    pub ipa: Option<String>,
+    /// Every `--ipa` given, in order. The first is what step 1 prepares; the
+    /// rest are signed and installed after it in the same run.
+    pub ipas: Vec<String>,
     pub anisette: Option<String>,
     /// With `export-cert`: where to write the `.p12`, and the password to
     /// encrypt it with (else it's asked on the terminal).
@@ -119,6 +134,11 @@ pub struct Args {
 }
 
 impl Args {
+    /// The first `--ipa`, which step 1 prepares (the rest follow it).
+    pub fn ipa_first(&self) -> Option<&str> {
+        self.ipas.first().map(String::as_str)
+    }
+
     pub fn pairing_path(&self) -> PathBuf {
         self.pairing_file
             .clone()
@@ -164,7 +184,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> std::result::Result<Par
         home: default_home(),
         pairing_file: None,
         apple_id: None,
-        ipa: None,
+        ipas: Vec::new(),
         anisette: None,
         out: None,
     };
@@ -194,16 +214,22 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> std::result::Result<Par
             "--home" => args.home = PathBuf::from(value("--home")?),
             "--pairing-file" => args.pairing_file = Some(PathBuf::from(value("--pairing-file")?)),
             "--apple-id" => args.apple_id = Some(value("--apple-id")?),
-            "--ipa" => args.ipa = Some(value("--ipa")?),
+            "--ipa" => args.ipas.push(value("--ipa")?),
             "--anisette" => args.anisette = Some(value("--anisette")?),
             "--turn-on" => args.turn_on = true,
             "--out" => args.out = Some(PathBuf::from(value("--out")?)),
-            "check" | "connect" | "developer-mode" | "export-cert" if !command_seen => {
+            "check" | "connect" | "developer-mode" | "export-cert" | "list" | "history"
+            | "backup" | "restore" | "renew" if !command_seen => {
                 command_seen = true;
                 args.command = match arg.as_str() {
                     "check" => Command::Check,
                     "connect" => Command::Connect,
                     "export-cert" => Command::ExportCert,
+                    "list" => Command::List,
+                    "history" => Command::History,
+                    "backup" => Command::Backup,
+                    "restore" => Command::Restore,
+                    "renew" => Command::Renew,
                     _ => Command::DeveloperMode,
                 };
             }
@@ -251,6 +277,22 @@ Open Minis, with your own Apple Account.
       asking: the iPhone restarts. iOS allows
       that only without a passcode; with one,
       siboot shows the switch instead.
+  {list}
+      Connect, and show the apps installed on this iPhone
+      that will expire, with how many days are left.
+      Needs no Apple Account.
+  {history}
+      Show this device's recent installs (name, version, when).
+      Works offline, with no iPhone and no Apple Account.
+  {renew}
+      Re-sign and reinstall every IPA kept from earlier runs
+      (~/.siboot/kept), renewing them before they expire.
+      Reuses the saved pairing and sign-in.
+  {backup}
+      Copy ~/.siboot to the folder given by --out, or restore
+      one with: restore --out FOLDER. Keeps the pairing,
+      the sign-in token and the signing key, so a new iPhone
+      needn't pair or sign in again. Holds secrets: keep it safe.
   {exportcert}
       Sign in and write this account's signing
       certificate as a .p12 (key + certificate),
@@ -319,6 +361,11 @@ Open Minis, with your own Apple Account.
         connect = flag("connect"),
         devmode = flag("developer-mode"),
         exportcert = flag("export-cert"),
+        list = flag("list"),
+        history = flag("history"),
+        backup = flag("backup"),
+        renew = flag("renew"),
+        restore = flag("restore"),
         apple_id = flag("--apple-id EMAIL"),
         ipa = flag("--ipa PATH|URL"),
         out = flag("--out PATH"),
@@ -561,7 +608,23 @@ async fn pipeline(args: &Args) -> Result<()> {
             ui::plan(&names, DEVMODE_STAGES);
         }
         Command::ExportCert => ui::plan(&STEP_NAMES[..1], STAGES),
+        Command::List => ui::plan(&STEP_NAMES[..3], STAGES),
+        Command::History | Command::Backup | Command::Restore => ui::plan(&STEP_NAMES[..1], STAGES),
+        Command::Renew => ui::plan(&STEP_NAMES, STAGES),
     }
+    // These three never touch the iPhone or Apple, so they run before any
+    // checking: history is a local file, and backup/restore copy a folder.
+    match args.command {
+        Command::History => {
+            history::show(&args.home, 20);
+            ui::finish("ประวัติการติดตั้ง", &["ดูทั้งหมดได้ในไฟล์ history.jsonl ในโฟลเดอร์ ~/.siboot"]);
+            return Ok(());
+        }
+        Command::Backup => return copy_siboot(args, Direction::Backup),
+        Command::Restore => return copy_siboot(args, Direction::Restore),
+        _ => {}
+    }
+
     // In the web workflow, choose what to install first: a known signer (which
     // downloads by URL) or the user's own IPA from Files. `--ipa` still wins.
     let ipa_choice = if args.command == Command::All && args.ipa.is_none() && web::page().is_some()
@@ -597,18 +660,41 @@ async fn pipeline(args: &Args) -> Result<()> {
     } else {
         None
     };
-    let effective_args = match (&uploaded_ipa, ipa_url) {
+    // A page choice replaces whatever `--ipa` said; otherwise the flags stay.
+    let mut effective_args = match (&uploaded_ipa, ipa_url) {
         (Some(upload), _) => Args {
-            ipa: Some(upload.path.to_string_lossy().into_owned()),
+            ipas: vec![upload.path.to_string_lossy().into_owned()],
             ..args.clone()
         },
         (_, Some((_, url))) => Args {
-            ipa: Some(url.to_string()),
+            ipas: vec![url.to_string()],
             ..args.clone()
         },
         (None, None) => args.clone(),
     };
+    // `renew` signs and installs whatever earlier runs kept, unless explicit
+    // `--ipa` arguments say otherwise.
+    if args.command == Command::Renew && effective_args.ipas.is_empty() {
+        effective_args.ipas = kept_ipas(&effective_args.home)?;
+    }
     let args = &effective_args;
+
+    // Warn about apps that are about to stop opening, so a renewal isn't
+    // discovered only when one refuses to launch. Free Apple Accounts last
+    // 7 days, so 5 is the last comfortable moment.
+    if args.command == Command::All {
+        let stale: Vec<history::Record> = history::read(&args.home)
+            .into_iter()
+            .filter(|r| r.ok && r.days_ago() >= 5)
+            .collect();
+        if let Some(oldest) = stale.first() {
+            ui::warn(&format!(
+                "{} ติดตั้งไว้นาน {} วันแล้ว — แอปฟรีจะหมดอายุที่ 7 วัน ใช้ siboot renew เพื่อต่ออายุ",
+                oldest.name,
+                oldest.days_ago()
+            ));
+        }
+    }
 
     // Before the request, a failure also says what siboot can't do without the
     // tunnel.
@@ -667,6 +753,19 @@ async fn pipeline(args: &Args) -> Result<()> {
         ui::finish("The tunnel works", &["This iPhone accepts the pairing file, and the tunnel opens with it."]);
         return Ok(());
     }
+    if args.command == Command::List {
+        let apps = apps::list(&mut connection).await?;
+        let soon = apps::report(&apps);
+        ui::finish(
+            &format!("{} แอปที่หมดอายุ", apps.len()),
+            &[if soon > 0 {
+                "มีแอปที่หมดอายุภายใน 2 วัน — ติดตั้งใหม่ด้วย siboot เพื่อต่ออายุ"
+            } else {
+                "ทุกแอปยังไม่หมดอายุในเร็ว ๆ นี้"
+            }],
+        );
+        return Ok(());
+    }
     if devmode {
         ui::step(4, "Asking this iPhone for Developer Mode");
         return developer_mode(args, &mut connection).await;
@@ -716,10 +815,29 @@ async fn pipeline(args: &Args) -> Result<()> {
     });
 
     ui::step(6, "Installing it");
-    let mut connection = tunnel::open(args.device, &pairing_path).await?;
-    let uploaded = install::install(&mut connection, &signed.app_dir).await?;
-    ui::ok(&format!("{} installed ({})", signed.name, signed.bundle_id));
-    ui::done(&format!("installed · {uploaded}"));
+    install_and_record(args, &signed, Some(ipa.path.as_path())).await?;
+    let mut signed = signed;
+
+    // Any further `--ipa` arguments are signed and installed in the same run,
+    // reusing the pairing, the sign-in and the certificate.
+    let extras: Vec<String> = args.ipas.iter().skip(1).cloned().collect();
+    for (n, extra) in extras.iter().enumerate() {
+        ui::status(&format!("ไฟล์เพิ่มเติม {}/{}: {extra}", n + 1, extras.len()));
+        let path = PathBuf::from(extra);
+        if !path.is_file() {
+            ui::warn(&format!("ข้าม {extra}: ไม่พบไฟล์"));
+            continue;
+        }
+        match sign::sign(&mut session, &path, &device, certificate_mode).await {
+            Ok(next) => {
+                install_and_record(args, &next, Some(path.as_path())).await?;
+                signed = next;
+            }
+            Err(e) => {
+                ui::warn(&format!("ข้าม {extra}: {}", e.advice));
+            }
+        }
+    }
 
     ui::step(7, "Finishing installation");
     if receives_pairing(&signed.bundle_id) {
@@ -746,6 +864,173 @@ async fn pipeline(args: &Args) -> Result<()> {
         ],
     );
     Ok(())
+}
+
+
+/// Install one signed app and record it in the history. Shared by the first
+/// `--ipa` and every extra one, so a multi-file run reports each the same way.
+async fn install_and_record(
+    args: &Args,
+    signed: &sign::Signed,
+    source_ipa: Option<&Path>,
+) -> Result<()> {
+    let pairing_path = args.pairing_path();
+    let mut connection = tunnel::open(args.device, &pairing_path).await?;
+    let uploaded = install::install(&mut connection, &signed.app_dir).await?;
+    ui::ok(&format!("{} installed ({})", signed.name, signed.bundle_id));
+    history::record(
+        &args.home,
+        history::Record {
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            name: signed.name.clone(),
+            bundle_id: Some(signed.bundle_id.clone()),
+            version: signed.version.clone(),
+            ok: true,
+        },
+    );
+    // Keep the source IPA so `siboot renew` can re-sign it later without the
+    // user finding the file again. The name is the app's, so a later version
+    // replaces it rather than piling up.
+    if let Some(source) = source_ipa
+        && let Some(name) = kept_name(signed)
+    {
+        let kept_dir = args.home.join("kept");
+        let _ = std::fs::create_dir_all(&kept_dir);
+        let _ = std::fs::copy(source, kept_dir.join(name));
+    }
+    ui::done(&format!("installed · {uploaded}"));
+    Ok(())
+}
+
+/// Every IPA kept by an earlier install, newest name first, for `renew`.
+fn kept_ipas(home: &Path) -> Result<Vec<String>> {
+    let dir = home.join("kept");
+    let mut paths: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "ipa"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    paths.sort();
+    if paths.is_empty() {
+        return Err(Fail::new(
+            "ไม่มี IPA ที่เก็บไว้ให้ต่ออายุ",
+            format!("{} is empty", dir.display()),
+        ));
+    }
+    Ok(paths)
+}
+
+/// The file name an app's kept IPA gets, e.g. `ESign-1.0.ipa`.
+fn kept_name(signed: &sign::Signed) -> Option<String> {
+    let safe: String = signed
+        .name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    Some(match &signed.version {
+        Some(v) => format!("{safe}-{v}.ipa"),
+        None => format!("{safe}.ipa"),
+    })
+}
+
+/// Which way `siboot backup` / `siboot restore` copy.
+enum Direction {
+    Backup,
+    Restore,
+}
+
+/// Copy `~/.siboot` to `--out`, or a backup in `--out` back over it.
+///
+/// The point is moving to a new iPhone without pairing and signing in again:
+/// the pairing file, the anisette identity and the sign-in token all live in
+/// that folder. It therefore holds secrets, so a restore only writes files it
+/// was given and never deletes anything already there.
+fn copy_siboot(args: &Args, direction: Direction) -> Result<()> {
+    let other = args
+        .out
+        .clone()
+        .ok_or_else(|| Fail::by_user("ต้องระบุโฟลเดอร์ด้วย --out"))?;
+    let (from, to, verb) = match direction {
+        Direction::Backup => (&args.home, &other, "สำรองข้อมูลไปยัง"),
+        Direction::Restore => (&other, &args.home, "กู้คืนจาก"),
+    };
+    if !from.is_dir() {
+        return Err(Fail::new(
+            format!("ไม่พบโฟลเดอร์ {}", from.display()),
+            "nothing to copy".into(),
+        ));
+    }
+    ui::activity(&format!("{verb} {}", to.display()));
+    let (files, bytes) = copy_tree(from, to)?;
+    ui::ok(&format!("คัดลอก {files} ไฟล์ ({:.1} KB)", bytes as f64 / 1024.0));
+    ui::finish(
+        match direction {
+            Direction::Backup => "สำรองข้อมูลแล้ว",
+            Direction::Restore => "กู้คืนแล้ว",
+        },
+        &[
+            "โฟลเดอร์นี้มีการจับคู่และข้อมูลลงชื่อเข้าใช้ Apple — เก็บเป็นความลับ อย่าแชร์",
+            "ย้ายไปเครื่องใหม่: คัดลอกโฟลเดอร์ไปวางใน Minis แล้วรัน siboot restore --out <โฟลเดอร์>",
+        ],
+    );
+    Ok(())
+}
+
+/// Recursively copy `from` into `to`, returning (files, bytes) copied.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Result<(usize, u64)> {
+    use std::io::ErrorKind;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    std::fs::create_dir_all(to).map_err(|e| {
+        Fail::new(format!("สร้าง {} ไม่ได้", to.display()), e.to_string())
+    })?;
+    let entries = std::fs::read_dir(from).map_err(|e| {
+        Fail::new(format!("อ่าน {} ไม่ได้", from.display()), e.to_string())
+    })?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let target = to.join(entry.file_name());
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => continue,
+        };
+        if kind.is_dir() {
+            // Skip the downloaded binaries' cache: large and rebuildable.
+            let (f, b) = copy_tree(&entry.path(), &target)?;
+            files += f;
+            bytes += b;
+        } else if kind.is_file() {
+            match std::fs::copy(entry.path(), &target) {
+                Ok(size) => {
+                    files += 1;
+                    bytes += size;
+                }
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    ui::detail(&format!("ข้าม {} (ไม่มีสิทธิ์)", entry.path().display()));
+                }
+                Err(e) => {
+                    return Err(Fail::new(
+                        format!("คัดลอก {} ไม่ได้", entry.path().display()),
+                        e.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok((files, bytes))
 }
 
 /// `siboot export-cert`: sign in, then write this account's signing key and

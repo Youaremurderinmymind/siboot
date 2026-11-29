@@ -94,7 +94,7 @@ struct Kept {
 
 /// `--ipa` as a path, or the URL it names, or SideInstaller's latest release.
 pub async fn get(args: &Args, mode: Mode) -> Result<Ipa> {
-    get_from(args.ipa.as_deref(), &args.home, mode, RELEASE_IPA).await
+    get_from(args.ipa_first(), &args.home, mode, RELEASE_IPA).await
 }
 
 /// `get`, with GitHub's address for the latest release given.
