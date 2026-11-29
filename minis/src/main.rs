@@ -844,7 +844,9 @@ async fn pipeline(args: &Args) -> Result<()> {
     ui::step(7, "Finishing installation");
     if receives_pairing(&signed.bundle_id) {
         ui::activity("handing the pairing to AelSign");
-        seed::hand_over(&mut connection, &signed.bundle_id, &pairing_path).await?;
+        // A fresh tunnel: the install above closed its own.
+        let mut handoff = tunnel::open(args.device, &pairing_path).await?;
+        seed::hand_over(&mut handoff, &signed.bundle_id, &pairing_path).await?;
         ui::done("AelSign has its pairing");
     } else {
         ui::note("Pairing handoff skipped for this IPA.");
