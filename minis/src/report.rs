@@ -62,6 +62,12 @@ fn compose(args: &Args) -> String {
         Command::Check => "check",
         Command::Connect => "connect",
         Command::DeveloperMode => "developer-mode",
+        Command::ExportCert => "export-cert",
+        Command::List => "list",
+        Command::History => "history",
+        Command::Backup => "backup",
+        Command::Restore => "restore",
+        Command::Renew => "renew",
     };
     let mut out = format!("siboot {VERSION} log · {command}");
     let flags = flags_given(std::env::args().skip(1));

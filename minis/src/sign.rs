@@ -11,6 +11,7 @@ use crate::account::Session;
 use crate::fail::{Fail, Result};
 use crate::tunnel::DeviceInfo;
 use crate::ui;
+pub use crate::web::CertificateMode;
 
 pub struct Signed {
     /// The signed `.app` folder, ready to upload.
@@ -19,10 +20,25 @@ pub struct Signed {
     pub name: String,
     /// `CFBundleShortVersionString`, when it has one.
     pub version: Option<String>,
+    /// The provisioning profile the signature was made with, as it was
+    /// embedded (`embedded.mobileprovision`). Exported beside a `.p12`, since
+    /// most other signing tools want the pair.
+    pub profile: Option<Vec<u8>>,
 }
 
-pub async fn sign(session: &mut Session, ipa: &Path, device: &DeviceInfo) -> Result<Signed> {
+pub async fn sign(
+    session: &mut Session,
+    ipa: &Path,
+    device: &DeviceInfo,
+    certificate_mode: CertificateMode,
+) -> Result<Signed> {
     ui::status("signing; this takes a while here");
+    match certificate_mode {
+        CertificateMode::Automatic => {}
+        CertificateMode::ExistingOnly | CertificateMode::OwnP12 => {
+            session.sideloader.use_existing_certificate_only();
+        }
+    }
     let (app_dir, _special) = session
         .sideloader
         .sign_app(
@@ -39,18 +55,26 @@ pub async fn sign(session: &mut Session, ipa: &Path, device: &DeviceInfo) -> Res
             Fail::new(sign_advice(&text), text)
         })?;
     let (bundle_id, name, version) = bundle_info(&app_dir)?;
+    // The signer embeds the team's profile into the app; keep a copy so a
+    // later export can hand out the certificate and its profile together.
+    let profile = std::fs::read(app_dir.join("embedded.mobileprovision")).ok();
     ui::ok(&format!("signed {name} as {bundle_id}"));
     Ok(Signed {
         app_dir,
         bundle_id,
         name,
         version,
+        profile,
     })
 }
 
 /// Advice for the refusals SideInstaller's own signing explains.
 fn sign_advice(text: &str) -> String {
-    if text.starts_with("device registration failed") {
+    if text.contains("No existing development certificate matches") {
+        "The chosen certificate's private key doesn't match an active development certificate on this Apple team. Its matching private key is required to sign; nothing was created, imported, or revoked. Choose a .p12 whose key belongs to a certificate on this team.".into()
+    } else if text.contains("No Payload directory") {
+        "ไฟล์ที่เลือกไม่ใช่ IPA ที่สมบูรณ์ — ไม่พบโฟลเดอร์ Payload/ ข้างใน. มักเกิดจากไฟล์ยังโหลดจาก iCloud ไม่ครบ หรือไฟล์นั้นเป็น ZIP ธรรมดา. ให้เปิดไฟล์ในแอป Files ให้โหลดครบ (แตะค้าง → ดาวน์โหลด) แล้วเลือกใหม่, หรืออัปโหลด IPA ที่ดาวน์โหลดมาจริง ๆ".into()
+    } else if text.starts_with("device registration failed") {
         "Apple wouldn't register this iPhone with your developer team, so it won't issue a \
          provisioning profile."
             .into()
@@ -95,6 +119,15 @@ fn bundle_info(app_dir: &Path) -> Result<(String, String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_only_mismatch_advice_explains_the_missing_private_key() {
+        let advice = sign_advice(
+            "No existing development certificate matches the private key already stored",
+        );
+        assert!(advice.contains("matching private key"));
+        assert!(advice.contains("nothing was created, imported, or revoked"));
+    }
 
     #[test]
     fn the_bundle_id_and_name_come_from_info_plist() {
